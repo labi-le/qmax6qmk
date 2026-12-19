@@ -14,10 +14,10 @@ This folder is a working archive for the Keychron Q6 Max setup. Read this file b
 | `/home/drive/code/qmax6qmk/scripts/q6max-restore.py` | Restores the VIA dynamic keymap, encoders and macro over raw HID. |
 | `/home/drive/code/qmax6qmk/backups/` | Archived VIA keymap JSON backups. |
 | `/home/drive/code/qmax6qmk/nixos/files/` | Archived copies of the NixOS and Home Manager files used on `pc`. |
-| `/home/labile/nix/.worktrees/keychron-litellm-status` | NixOS worktree used for the keyboard status service. Run `make switch` here. |
-| `/home/labile/nix/.scratch/keychron-litellm-status.patch` | Patch containing the current NixOS-side changes. |
+| `/home/labile/nix` | Live NixOS source checkout on `main`. Edit and run `make switch` here. |
+| `/home/labile/nix/.scratch/keychron-litellm-status.patch` | Historical task patch; the changes are integrated into `main` and may have moved on. |
 
-The archive is not the live NixOS source tree. Edit the worktree first, apply it, then copy the changed files here.
+The archive is not the live NixOS source tree. Edit `/home/labile/nix` on `main`, apply it, then copy the changed files here. Do not leave keyboard changes only in a task branch or worktree: after the task worktree was removed, a reboot activated a home-manager generation built from `main` without the service and Niri binding, and the keyboard status disappeared. The fix was to cherry-pick the task commit onto `main`, switch from `/home/labile/nix`, and keep the integration in `main`.
 
 ## Hardware
 
@@ -41,7 +41,7 @@ nix-shell --run 'make keychron/q6_max/ansi_encoder:litellm'
 
 The build outputs `.build/keychron_q6_max_ansi_encoder_litellm.bin` and `.hex`. Copy both to `qmax6qmk/firmware/` after a successful build. Copy the updated `keymap.c` to `qmax6qmk/qmk/keyboards/keychron/q6_max/ansi_encoder/keymaps/litellm/` as well.
 
-The QMK tree is on the `2025q3` branch. The `litellm` keymap is not tracked by the upstream repository, so `git status` in the QMK checkout shows it as untracked. Treat it as a local source file and keep the archive copy current.
+The QMK checkout uses the local branch `keychron-q6-max-litellm` tracking the user's fork `fork` (`labi-le/qmk_firmware`), with upstream `origin` at Keychron. The `litellm` keymap and `shell.nix` are committed on that branch. `.omp/` and `WATCHDOG.yml` are unrelated untracked harness files; do not include them in commits or archive copies.
 
 ## Bootloader and flashing
 
@@ -125,7 +125,9 @@ The custom keymap file includes the stock Keychron keymap:
 #include "../keychron/keymap.c"
 ```
 
-It then overrides `rgb_matrix_indicators_advanced_user`. The current renderer paints a static red used segment and a static green free segment. It does not animate. Do not add breathing, waves or request pulses without an explicit request.
+It then overrides `rgb_matrix_indicators_advanced_user`. The current renderer paints discrete red used keys and green free keys. It does not animate. Do not add breathing, waves or request pulses without an explicit request.
+
+The custom renderer only runs when `rgb_matrix_get_mode() == RGB_MATRIX_SOLID_COLOR` (effect 1). The standard Keychron RGB mode key (`UG_NEXT` / `QK_UNDERGLOW_MODE_NEXT`) cycles the normal QMK effects in other modes, and the host reads the current effect with `keychron-backlight effect`, skipping color writes when the effect is not 1. Solid mode is the capacity/mode display; all other modes are stock keyboard effects.
 
 The keymap uses `hue` from the host as an encoded free percentage:
 
@@ -136,17 +138,15 @@ used_percent = 100 - free_percent
 
 The host sends `hue` in the range 0..85. `hue = 85` means everything is free and the keyboard is fully green. `hue = 0` means everything is used and the keyboard is fully red.
 
-The renderer maps each LED by its x coordinate:
+The renderer fills discrete keys, not a gradient. On first call it sorts the `RGB_MATRIX_LED_COUNT` LEDs by `(x, y)` and stores each LED's rank. Each frame it computes:
 
 ```text
-band = 2000
-delta = x * 100 - used_percent * 225
-x below the threshold - band: red
-x above the threshold + band: green
-inside the band: linear red to green blend
+red_count = (used_percent * RGB_MATRIX_LED_COUNT + 50) / 100
+rank < red_count: red
+rank >= red_count: green
 ```
 
-The keyboard layout coordinate width is 225. The transition band is about 40 x units, roughly 18 percent of the keyboard width. There is no per-key request display; the LED width is a percentage bar.
+Each key is either red or green, so the boundary moves one key at a time. The first keys are the left columns, top to bottom, then the next column to the right. The hardware is per-key addressable; the previous x-coordinate gradient was a renderer choice, not a hardware limit.
 
 A breathing implementation was tested and then removed at the user's request. The first version used `abs8(sin8(...) - 128) * 2`; that folds the sine into two half-cycles and produced an apparent period of about 1.5 seconds, which the user described as flicker. A later version used a direct `sin8` with a longer period, but the user then asked to remove breathing entirely. If breathing is requested again, use one direct `sin8` cycle, not the folded `abs8` formula, and rebuild plus reflash. Do not try to animate only the green channel through the current host protocol; it only sends hue and saturation, and changing global brightness would affect the red segment and overwrite the user's brightness setting.
 
@@ -158,13 +158,13 @@ A breathing implementation was tested and then removed at the user's request. Th
 - Value id `0x02`: effect. `0` is off, `1` is solid.
 - Value id `0x04`: hue and saturation.
 
-The usual operation is `keychron-backlight color <hue> 255`: set value id 4 and then value id 2 to solid. `off` sets effect 0. `on` sets red and solid.
+The usual operation is `keychron-backlight color <hue> 255`: set value id 4 and then value id 2 to solid. `off` sets effect 0. `on` sets red and solid. `effect` reads the current QMK RGB mode through `id_custom_get_value` channel 3, value id 2; the host uses it to avoid overwriting a standard QMK effect. The `keychron-backlight` helper must support `effect` for this to work.
 
 OpenRGB detection for this keyboard is deliberately disabled before OpenRGB starts, so OpenRGB does not take over the firmware lighting. Do not re-enable that detector without checking the existing NixOS module.
 
 ## Host status service
 
-`keychron-litellm-status` is the host-side recolouring script. It currently supports one preset, `litellm`.
+`keychron-litellm-status` is the host-side recolouring script. It supports two presets: `litellm` (capacity display) and `openrgb` (solid red, matching the current OpenRGB default `FF0000`). `next` cycles `litellm -> openrgb -> litellm`, and `next`/`use` force solid mode through `apply_metric_now` so the selected mode is visible even if a standard QMK RGB effect was active. The periodic timer uses `refresh`, reads `keychron-backlight effect`, and still respects non-solid effects.
 
 The service reads:
 
@@ -205,7 +205,7 @@ The timer currently runs every 30 seconds. This is deliberate: `litellm` is a mo
 
 ## NixOS integration
 
-The live NixOS configuration is in `/home/labile/nix`. Use the worktree at `/home/labile/nix/.worktrees/keychron-litellm-status` for keyboard changes. The relevant files are:
+The live NixOS configuration is in `/home/labile/nix` on `main`. Make keyboard changes there, not in a temporary worktree that is later removed. The relevant files are:
 
 - `home-manager/modules/niri.nix`: Niri binds, status service and timer.
 - `pkgs/keychron-litellm-status.nix`: host status script.
@@ -216,7 +216,7 @@ The live NixOS configuration is in `/home/labile/nix`. Use the worktree at `/hom
 Apply with:
 
 ```bash
-cd /home/labile/nix/.worktrees/keychron-litellm-status
+cd /home/labile/nix
 make switch
 ```
 
@@ -236,7 +236,7 @@ XF86Launch5 {
 }
 ```
 
-With only the `litellm` preset present, pressing this key refreshes the status rather than switching presets. That is intentional, but the binding can be removed if the user no longer wants a manual refresh key.
+Pressing this key runs `next`, which cycles `litellm` (capacity) -> `openrgb` (solid red) -> `litellm` and forces solid mode via `apply_metric_now`. The periodic timer uses `refresh()` instead and skips applying color when a standard QMK RGB effect is active, so the standard RGB mode key continues to work.
 
 Nix store paths in generated `~/.config/niri/config.kdl` are symlinks. Never edit those files directly. Edit the module, switch, then reload Niri.
 
@@ -245,16 +245,24 @@ Nix store paths in generated `~/.config/niri/config.kdl` are symlinks. Never edi
 After changing the NixOS-side keyboard code:
 
 ```bash
-SRC=/home/labile/nix/.worktrees/keychron-litellm-status
+SRC=/home/labile/nix
 DST=/home/drive/code/qmax6qmk/nixos/files
 cp "$SRC/pkgs/keychron-litellm-status.nix" "$DST/keychron-litellm-status.nix"
+cp "$SRC/pkgs/keychron-backlight.nix" "$DST/keychron-backlight.nix"
 cp "$SRC/home-manager/modules/niri.nix" "$DST/niri.nix"
-(cd "$SRC" && git diff HEAD --binary > /home/labile/nix/.scratch/keychron-litellm-status.patch && git diff --check)
+(cd "$SRC" && git diff --check)
 ```
 
 Keep `nixos/files/grafana.nix` absent unless a server-side change is actually part of the task. A previous attempt to add a faster nginx scrape interval was reverted when the keyboard nginx display was removed.
 
 The archive is meant to survive a reboot. Rebuild firmware, copy the `.bin` and `.hex`, copy the keymap source and keep the restore script and backup together.
+
+## Git remotes and publishing
+
+- `/home/labile/nix`: `main` tracks `origin` `git@github.com:labi-le/nixos.git`; push `main` after keyboard changes.
+- `/home/drive/code/qmk_firmware`: branch `keychron-q6-max-litellm` tracks `fork` `https://github.com/labi-le/qmk_firmware.git`; upstream `origin` is `Keychron/qmk_firmware` and is not writable. Never commit `.omp/` or `WATCHDOG.yml`.
+- `/home/drive/code/qmax6qmk`: `main` tracks `origin` public repo `https://github.com/labi-le/qmax6qmk`; this archive is scanned for secrets before public pushes and currently has none.
+- Commit messages use one line `component: short description`; commit helpers reject bodies. Pull/rebase onto `origin/main` before pushing `main`; do not force-push.
 
 ## Verification checklist
 
@@ -265,12 +273,17 @@ Run these after changes:
 systemctl --user show keychron-litellm-status.service -p Result -p ExecMainStatus
 systemctl --user is-active keychron-litellm-status.timer
 systemctl --user cat keychron-litellm-status.timer --no-pager
+BIN=$(systemctl --user show keychron-litellm-status.service -p ExecStart --value | sed -n 's/.*path=\([^ ]*\).*/\1/p')
+"$BIN" list
+"$BIN" show
+HELPER=$(strings "$BIN" | sed -n 's/.*KEYCHRON_BACKLIGHT = "\([^"]*\)".*/\1/p' | head -1)
+"$HELPER" effect
 
 # Niri config
 niri validate -c /home/labile/.config/niri/config.kdl
 
 # routing registry
-cd /home/labile/nix/.worktrees/keychron-litellm-status
+cd /home/labile/nix
 python3 .omp/nix-control-mcp/routes_test.py
 git diff --check
 
@@ -286,7 +299,9 @@ After flashing, also verify:
 - USB ID is back to `3434:0860`.
 - The restore script reports 480 keycodes and `keycode mismatches 0`.
 - The macro readback is `b'commit, push\x01\x01(\x00)'`.
-- `keychron-litellm-status show` prints `litellm`.
+- `keychron-litellm-status list` prints `litellm` and `openrgb`; `show` prints the active one.
+- `keychron-backlight effect` reports `1` in a status mode; a standard QMK effect has another numeric value.
+- Pressing F14 (`XF86Launch5` -> `next`) cycles `litellm` and `openrgb`, forces `effect = 1`, and updates the hue cache.
 - The service reports `Result=success` and `ExecMainStatus=0`.
 
 ## Pitfalls learned in this session
@@ -305,16 +320,22 @@ After flashing, also verify:
 - The nginx `/nginx_status` probe counts itself in `Reading + Writing`; subtract one for active request counts. This mode is currently removed anyway.
 - Prometheus scrape interval is 1 minute for nginx, so Prometheus alone cannot show per-request activity.
 - Do not hand-edit generated files under `~/.config`, `/etc` or the Nix store. Change the source module and switch.
-- Do not commit, push, merge or tag unless the user explicitly asks. The NixOS worktree can contain unrelated user changes; preserve them.
+- Do not commit, push, merge or tag unless the user explicitly asks. The live Nix repo can contain unrelated user changes; preserve them.
+- A keyboard change kept only in a task worktree can vanish after reboot when `main` is rebuilt. Integrate it into `/home/labile/nix` on `main` and switch from there.
+- The custom RGB renderer originally ran in every QMK effect and made the standard RGB mode key look broken. It now returns early unless `rgb_matrix_get_mode() == RGB_MATRIX_SOLID_COLOR`; the host also reads `keychron-backlight effect` and skips color writes for other effects.
+- `next` and `use` must force solid mode through `apply_metric_now`; the periodic `refresh` intentionally skips applying color when a standard QMK effect is active. This is why F14 did not switch the display back until `set_metric` was changed.
+- The keyboard is per-key addressable. The earlier smooth x-coordinate gradient was a renderer choice, not a hardware limit. Capacity now uses discrete ranks sorted by `(x, y)` and currently has only red and green; adding orange/yellow transition keys is an optional future change.
+- OpenRGB's detector for the Keychron is deliberately disabled in `hosts/configuration.nix`; the `openrgb` host mode emulates the profile's default solid red (`FF0000`) with hue 0, sat 255.
+- The status script caches hue and preset under `$XDG_RUNTIME_DIR`, which is ephemeral. Niri's `restore` run and the enabled 30s timer rebuild the keyboard state after reboot; verify the home-manager unit and Niri binding exist after any rebuild.
 - Use the `read`, `grep` and `glob` tools instead of shell `cat`, `head`, `tail` or `sed` in this environment. The shell policy rejects those commands.
 
 ## Deliberate current state
 
-- Firmware: custom `litellm` keymap, static red/orange/green fill, no breathing, no nginx request display.
-- Host metric: `litellm` only.
+- Firmware: custom `litellm` keymap, discrete per-key red/green capacity fill (two colours, no gradient), solid-mode-only custom renderer, no breathing, no nginx request display. Standard QMK RGB effects work in all other modes.
+- Host modes: `litellm` (capacity) and `openrgb` (solid red), cycled by `next`; `next`/`use` force solid mode, the 30s timer respects other RGB effects.
 - Status timer: 30 seconds.
-- F14 physical key: `XF86Launch5` in Niri, currently refreshes the `litellm` status.
+- F14 physical key: `XF86Launch5` in Niri; `next` cycles `litellm` / `openrgb` in solid mode and forces solid mode on.
 - Keymap and macro: supplied by the VIA backup and restored after each flash.
-- Archive: firmware, keymap source, restore script and NixOS snippets are kept in this folder.
+- Archive and live source: firmware, keymap source, restore script and NixOS snippets are in this folder; live NixOS source is `/home/labile/nix` on `main`.
 
 If a future request conflicts with one of these choices, ask first. Several of them were reversed after user feedback, so do not treat an old experiment as the intended design.
