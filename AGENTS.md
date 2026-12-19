@@ -273,10 +273,11 @@ Run these after changes:
 systemctl --user show keychron-litellm-status.service -p Result -p ExecMainStatus
 systemctl --user is-active keychron-litellm-status.timer
 systemctl --user cat keychron-litellm-status.timer --no-pager
-BIN=$(systemctl --user show keychron-litellm-status.service -p ExecStart --value | sed -n 's/.*path=\([^ ]*\).*/\1/p')
+BIN=$(systemctl --user show keychron-litellm-status.service -p ExecStart --value | awk '{print $2}' | cut -d= -f2)
 "$BIN" list
 "$BIN" show
-HELPER=$(strings "$BIN" | sed -n 's/.*KEYCHRON_BACKLIGHT = "\([^"]*\)".*/\1/p' | head -1)
+PKG=$(dirname "$(dirname "$BIN")")
+HELPER=$(nix-store -q --references "$PKG" | awk '/-keychron-backlight$/ {print $0 "/bin/keychron-backlight"}')
 "$HELPER" effect
 
 # Niri config
